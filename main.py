@@ -1,11 +1,19 @@
+from contextlib import asynccontextmanager
 from fastapi import FastAPI
+from database import init_db
 from routers import tasks, stats
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    await init_db()
+    yield
 
 app = FastAPI(
     title="ToDo лист API",
     description="API для управления задачами с использованием матрицы Эйзенхауэра",
-    version="1.0.0",
+    version="2.0.0",
     contact={"name": "София"},
+    lifespan=lifespan,
 )
 
 app.include_router(tasks.router, prefix="/api/v1")
