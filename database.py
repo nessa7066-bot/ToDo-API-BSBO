@@ -3,17 +3,26 @@ from sqlalchemy.orm import declarative_base
 from typing import AsyncGenerator
 import os
 from dotenv import load_dotenv
+from sqlalchemy.pool import NullPool
+
 
 load_dotenv()
 DATABASE_URL = os.getenv("DATABASE_URL")
+
+from sqlalchemy.pool import NullPool
 
 engine = create_async_engine(
     DATABASE_URL,
     echo=True,
     future=True,
-    pool_pre_ping=True,
-    connect_args={"statement_cache_size": 0},
+    poolclass=NullPool,
+    connect_args={
+        "statement_cache_size": 0,
+        "prepared_statement_cache_size": 0,
+        "server_settings": {"jit": "off"},
+    },
 )
+
 
 async_session_maker = async_sessionmaker(
     engine,

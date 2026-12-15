@@ -3,10 +3,10 @@ from fastapi import FastAPI
 from database import init_db
 from scheduler import start_scheduler
 from routers import tasks, stats
+from routers import tasks, stats, auth
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    await init_db()
     scheduler = start_scheduler()
     yield
     scheduler.shutdown()
@@ -21,6 +21,8 @@ app = FastAPI(
 
 app.include_router(tasks.router, prefix="/api/v1")
 app.include_router(stats.router, prefix="/api/v1")
+app.include_router(auth.router, prefix="/api/v1")
+
 
 @app.get("/")
 async def welcome() -> dict:
