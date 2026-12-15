@@ -1,12 +1,15 @@
 from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from database import init_db
+from scheduler import start_scheduler
 from routers import tasks, stats
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     await init_db()
+    scheduler = start_scheduler()
     yield
+    scheduler.shutdown()
 
 app = FastAPI(
     title="ToDo лист API",

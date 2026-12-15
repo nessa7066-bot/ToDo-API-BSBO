@@ -7,6 +7,7 @@ from typing import List
 from database import get_db
 from models import Task
 from schemas import TaskCreate, TaskUpdate, TaskResponse
+from utils import calculate_urgency, calculate_quadrant, enrich_task_with_deadline_info
 
 router = APIRouter(
     prefix="/tasks",
@@ -14,54 +15,49 @@ router = APIRouter(
     responses={404: {"description": "Task not found"}},
 )
 
-
 @router.get("", response_model=List[TaskResponse])
 async def get_all_tasks(db: AsyncSession = Depends(get_db)):
     result = await db.execute(select(Task).order_by(Task.id))
-    return result.scalars().all()
+    return [enrich_task_with_deadline_info(t) for t in result.scalars().all()]
 
+@router.get("/today", response_model=List[TaskResponse])
+async def get_tasks_today(db: AsyncSession = Depends(get_db)):
+    result = await db.execute(select(Task).where(Task.completed == False))
+    today = datetime.now(timezone.utc).date()
+    return [
+        enrich_task_with_deadline_info(t)
+        for t in result.scalars().all()
+        if t.deadline_at and t.deadline_at.date() == today
+    ]
 
 @router.get("/search", response_model=List[TaskResponse])
 async def search_tasks(q: str, db: AsyncSession = Depends(get_db)):
     keyword = q.strip()
     if len(keyword) < 2:
-        raise HTTPException(
-            status_code=400, detail="Ключевое слово должно содержать минимум 2 символа"
-        )
+        raise HTTPException(status_code=400, detail="Ключевое слово должно содержать минимум 2 символа")
     pattern = f"%{keyword}%"
-    stmt = select(Task).where(
-        or_(Task.title.ilike(pattern), Task.description.ilike(pattern))
+    result = await db.execute(
+        select(Task).where(or_(Task.title.ilike(pattern), Task.description.ilike(pattern)))
     )
-    result = await db.execute(stmt)
-    tasks = result.scalars().all()
+    tasks = [enrich_task_with_deadline_info(t) for t in result.scalars().all()]
     if not tasks:
-        raise HTTPException(
-            status_code=404, detail="По данному запросу ничего не найдено"
-        )
+        raise HTTPException(status_code=404, detail="По данному запросу ничего не найдено")
     return tasks
-
 
 @router.get("/status/{status_value}", response_model=List[TaskResponse])
 async def get_tasks_by_status(status_value: str, db: AsyncSession = Depends(get_db)):
     if status_value not in ["completed", "pending"]:
-        raise HTTPException(
-            status_code=404,
-            detail="Статус не найден. Используйте: completed или pending",
-        )
+        raise HTTPException(status_code=404, detail="Статус не найден. Используйте: completed или pending")
     is_completed = status_value == "completed"
     result = await db.execute(select(Task).where(Task.completed == is_completed))
-    return result.scalars().all()
-
+    return [enrich_task_with_deadline_info(t) for t in result.scalars().all()]
 
 @router.get("/quadrant/{quadrant}", response_model=List[TaskResponse])
 async def get_tasks_by_quadrant(quadrant: str, db: AsyncSession = Depends(get_db)):
     if quadrant not in ["Q1", "Q2", "Q3", "Q4"]:
-        raise HTTPException(
-            status_code=400, detail="Неверный квадрант. Используйте: Q1, Q2, Q3, Q4"
-        )
+        raise HTTPException(status_code=400, detail="Неверный квадрант. Используйте: Q1, Q2, Q3, Q4")
     result = await db.execute(select(Task).where(Task.quadrant == quadrant))
-    return result.scalars().all()
-
+    return [enrich_task_with_deadline_info(t) for t in result.scalars().all()]
 
 @router.get("/{task_id}", response_model=TaskResponse)
 async def get_task_by_id(task_id: int, db: AsyncSession = Depends(get_db)):
@@ -69,37 +65,27 @@ async def get_task_by_id(task_id: int, db: AsyncSession = Depends(get_db)):
     task = result.scalar_one_or_none()
     if not task:
         raise HTTPException(status_code=404, detail="Задача не найдена")
-    return task
-
+    return enrich_task_with_deadline_info(task)
 
 @router.post("/", response_model=TaskResponse, status_code=status.HTTP_201_CREATED)
 async def create_task(task: TaskCreate, db: AsyncSession = Depends(get_db)):
-    if task.is_important and task.is_urgent:
-        quadrant = "Q1"
-    elif task.is_important and not task.is_urgent:
-        quadrant = "Q2"
-    elif not task.is_important and task.is_urgent:
-        quadrant = "Q3"
-    else:
-        quadrant = "Q4"
-
+    is_urgent = calculate_urgency(task.deadline_at) if task.deadline_at else task.is_urgent
+    quadrant = calculate_quadrant(task.is_important, is_urgent)
     new_task = Task(
         title=task.title,
         description=task.description,
         is_important=task.is_important,
-        is_urgent=task.is_urgent,
+        is_urgent=is_urgent,
         quadrant=quadrant,
+        deadline_at=task.deadline_at,
     )
     db.add(new_task)
     await db.commit()
     await db.refresh(new_task)
-    return new_task
-
+    return enrich_task_with_deadline_info(new_task)
 
 @router.put("/{task_id}", response_model=TaskResponse)
-async def update_task(
-    task_id: int, task_update: TaskUpdate, db: AsyncSession = Depends(get_db)
-):
+async def update_task(task_id: int, task_update: TaskUpdate, db: AsyncSession = Depends(get_db)):
     result = await db.execute(select(Task).where(Task.id == task_id))
     task = result.scalar_one_or_none()
     if not task:
@@ -109,20 +95,14 @@ async def update_task(
     for field, value in update_data.items():
         setattr(task, field, value)
 
-    if "is_important" in update_data or "is_urgent" in update_data:
-        if task.is_important and task.is_urgent:
-            task.quadrant = "Q1"
-        elif task.is_important and not task.is_urgent:
-            task.quadrant = "Q2"
-        elif not task.is_important and task.is_urgent:
-            task.quadrant = "Q3"
-        else:
-            task.quadrant = "Q4"
+    if "deadline_at" in update_data and task.deadline_at is not None:
+        task.is_urgent = calculate_urgency(task.deadline_at)
+    if "is_important" in update_data or "is_urgent" in update_data or "deadline_at" in update_data:
+        task.quadrant = calculate_quadrant(task.is_important, task.is_urgent)
 
     await db.commit()
     await db.refresh(task)
-    return task
-
+    return enrich_task_with_deadline_info(task)
 
 @router.patch("/{task_id}/complete", response_model=TaskResponse)
 async def complete_task(task_id: int, db: AsyncSession = Depends(get_db)):
@@ -135,8 +115,7 @@ async def complete_task(task_id: int, db: AsyncSession = Depends(get_db)):
     task.completed_at = datetime.now(timezone.utc)
     await db.commit()
     await db.refresh(task)
-    return task
-
+    return enrich_task_with_deadline_info(task)
 
 @router.delete("/{task_id}", status_code=status.HTTP_204_NO_CONTENT)
 async def delete_task(task_id: int, db: AsyncSession = Depends(get_db)):
